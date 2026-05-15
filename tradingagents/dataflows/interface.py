@@ -23,6 +23,23 @@ from .alpha_vantage import (
     get_global_news as get_alpha_vantage_global_news,
 )
 from .alpha_vantage_common import AlphaVantageRateLimitError
+from .akshare_data import (
+    _is_a_share_ticker,
+    get_stock as get_akshare_stock,
+    get_indicators as get_akshare_indicators,
+    get_fundamentals as get_akshare_fundamentals,
+    get_balance_sheet as get_akshare_balance_sheet,
+    get_cashflow as get_akshare_cashflow,
+    get_income_statement as get_akshare_income_statement,
+    get_news as get_akshare_news,
+    get_global_news as get_akshare_global_news,
+    get_insider_transactions as get_akshare_insider_transactions,
+)
+from .a_stock_data import (
+    get_stock_data_a_stock,
+    get_indicators_a_stock,
+    get_fundamentals_a_stock,
+)
 
 # Configuration and routing logic
 from .config import get_config
@@ -63,47 +80,60 @@ TOOLS_CATEGORIES = {
 VENDOR_LIST = [
     "yfinance",
     "alpha_vantage",
+    "akshare",
 ]
 
 # Mapping of methods to their vendor-specific implementations
 VENDOR_METHODS = {
     # core_stock_apis
     "get_stock_data": {
+        "a_stock_data": get_stock_data_a_stock,  # A股优先使用
+        "akshare": get_akshare_stock,
         "alpha_vantage": get_alpha_vantage_stock,
         "yfinance": get_YFin_data_online,
     },
     # technical_indicators
     "get_indicators": {
+        "a_stock_data": get_indicators_a_stock,  # A股优先使用
+        "akshare": get_akshare_indicators,
         "alpha_vantage": get_alpha_vantage_indicator,
         "yfinance": get_stock_stats_indicators_window,
     },
     # fundamental_data
     "get_fundamentals": {
+        "a_stock_data": get_fundamentals_a_stock,  # A股优先使用
+        "akshare": get_akshare_fundamentals,
         "alpha_vantage": get_alpha_vantage_fundamentals,
         "yfinance": get_yfinance_fundamentals,
     },
     "get_balance_sheet": {
+        "akshare": get_akshare_balance_sheet,
         "alpha_vantage": get_alpha_vantage_balance_sheet,
         "yfinance": get_yfinance_balance_sheet,
     },
     "get_cashflow": {
+        "akshare": get_akshare_cashflow,
         "alpha_vantage": get_alpha_vantage_cashflow,
         "yfinance": get_yfinance_cashflow,
     },
     "get_income_statement": {
+        "akshare": get_akshare_income_statement,
         "alpha_vantage": get_alpha_vantage_income_statement,
         "yfinance": get_yfinance_income_statement,
     },
     # news_data
     "get_news": {
+        "akshare": get_akshare_news,
         "alpha_vantage": get_alpha_vantage_news,
         "yfinance": get_news_yfinance,
     },
     "get_global_news": {
-        "yfinance": get_global_news_yfinance,
+        "akshare": get_akshare_global_news,
         "alpha_vantage": get_alpha_vantage_global_news,
+        "yfinance": get_global_news_yfinance,
     },
     "get_insider_transactions": {
+        "akshare": get_akshare_insider_transactions,
         "alpha_vantage": get_alpha_vantage_insider_transactions,
         "yfinance": get_yfinance_insider_transactions,
     },
@@ -132,7 +162,16 @@ def get_vendor(category: str, method: str = None) -> str:
     return config.get("data_vendors", {}).get(category, "default")
 
 def route_to_vendor(method: str, *args, **kwargs):
-    """Route method calls to appropriate vendor implementation with fallback support."""
+    """Route method calls to appropriate vendor implementation with fallback support.
+    
+    Automatically detects A-share tickers and routes to a_stock_data first, then akshare, then others.
+    """
+    # Detect A-share ticker from the first positional argument if present
+    ticker = args[0] if args else kwargs.get("symbol") or kwargs.get("ticker")
+    is_a_share = False
+    if ticker and isinstance(ticker, str):
+        is_a_share = _is_a_share_ticker(ticker)
+
     category = get_category_for_method(method)
     vendor_config = get_vendor(category, method)
     primary_vendors = [v.strip() for v in vendor_config.split(',')]
@@ -143,6 +182,20 @@ def route_to_vendor(method: str, *args, **kwargs):
     # Build fallback chain: primary vendors first, then remaining available vendors
     all_available_vendors = list(VENDOR_METHODS[method].keys())
     fallback_vendors = primary_vendors.copy()
+
+    # For A-share tickers, prioritize a_stock_data > akshare > others
+    if is_a_share:
+        # Remove any existing a_stock_data and akshare from fallback_vendors first
+        for vendor in ["a_stock_data", "akshare"]:
+            if vendor in fallback_vendors:
+                fallback_vendors.remove(vendor)
+        
+        # Insert in correct order: a_stock_data first, then akshare
+        for vendor in ["a_stock_data", "akshare"]:
+            if vendor in all_available_vendors:
+                fallback_vendors.insert(0, vendor)
+
+    # Add remaining vendors
     for vendor in all_available_vendors:
         if vendor not in fallback_vendors:
             fallback_vendors.append(vendor)
@@ -156,7 +209,11 @@ def route_to_vendor(method: str, *args, **kwargs):
 
         try:
             return impl_func(*args, **kwargs)
-        except AlphaVantageRateLimitError:
-            continue  # Only rate limits trigger fallback
+        except Exception as e:
+            # Fallback on any error, not just rate limits
+            import logging
+            logger = logging.getLogger(__name__)
+            logger.warning(f"Vendor '{vendor}' failed for {method}, trying next: {e}")
+            continue
 
     raise RuntimeError(f"No available vendor for '{method}'")

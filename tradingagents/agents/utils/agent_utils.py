@@ -38,6 +38,16 @@ def get_language_instruction() -> str:
 
 def build_instrument_context(ticker: str) -> str:
     """Describe the exact instrument so agents preserve exchange-qualified tickers."""
+    from tradingagents.dataflows.akshare_data import _is_a_share_ticker
+
+    is_a_share = _is_a_share_ticker(ticker)
+    if is_a_share:
+        return (
+            f"The instrument to analyze is `{ticker}` (A-share / 沪深A股). "
+            "Use this exact ticker in every tool call, report, and recommendation, "
+            "preserving any exchange suffix (e.g. `.SH`, `.SZ`). "
+            "This is a China A-share stock traded on the Shanghai or Shenzhen stock exchange."
+        )
     return (
         f"The instrument to analyze is `{ticker}`. "
         "Use this exact ticker in every tool call, report, and recommendation, "
