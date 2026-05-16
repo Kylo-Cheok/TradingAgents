@@ -264,9 +264,9 @@ def get_balance_sheet(ticker: str, freq: str = "quarterly", curr_date: str = Non
 
     try:
         if freq.lower() == "quarterly":
-            df = _ak_retry(lambda: ak.stock_financial_report_sina(stock=code, symbol="lrb"))
+            df = _ak_retry(lambda: ak.stock_financial_report_sina(stock=code, symbol="zcfzb"))
         else:
-            df = _ak_retry(lambda: ak.stock_financial_report_sina(stock=code, symbol="lrb"))
+            df = _ak_retry(lambda: ak.stock_financial_report_sina(stock=code, symbol="zcfzb"))
     except Exception as e:
         raise RuntimeError(f"Failed to retrieve balance sheet from AKShare for {ticker}: {str(e)}")
 
@@ -390,6 +390,10 @@ def get_global_news(
     """
     Retrieve global/A-share market macro news using AKShare.
 
+    Tries multiple news sources in order:
+    1. CCTV financial news (ak.news_cctv)
+    2. A-share market activity overview (fallback)
+
     Args:
         curr_date: Current date in yyyy-mm-dd format
         look_back_days: Number of days to look back
@@ -406,25 +410,44 @@ def get_global_news(
 
     curr_dt = datetime.strptime(curr_date, "%Y-%m-%d")
     start_dt = curr_dt - relativedelta(days=look_back_days)
-
-    try:
-        # Use stock_zt_pool_em for market sentiment or major news
-        df = _ak_retry(lambda: ak.stock_zt_pool_em(date=curr_date.replace("-", "")))
-    except Exception:
-        df = None
+    start_date = start_dt.strftime("%Y-%m-%d")
 
     news_str = ""
-    if df is not None and not df.empty:
-        for _, row in df.head(limit).iterrows():
-            name = row.get("名称", "")
-            code = row.get("代码", "")
-            news_str += f"### {name} ({code})\n"
-            news_str += "A-share market activity data.\n\n"
+
+    # Try CCTV financial news first
+    try:
+        df_news = _ak_retry(lambda: ak.news_cctv())
+        if df_news is not None and not df_news.empty:
+            for _, row in df_news.head(limit).iterrows():
+                title = row.get("标题", row.get("title", ""))
+                pub_date = str(row.get("发布时间", row.get("date", "")))
+                content = str(row.get("内容", row.get("content", "")))[:300]
+                news_str += f"### {title}\n"
+                news_str += f"发布时间: {pub_date}\n"
+                if content:
+                    news_str += f"{content}\n"
+                news_str += "\n"
+    except Exception as e:
+        logger.warning(f"CCTV news fetch failed: {e}")
+
+    # Fallback: A-share market overview from limit-up pool data
+    if not news_str:
+        try:
+            df = _ak_retry(lambda: ak.stock_zt_pool_em(date=curr_date.replace("-", "")))
+            if df is not None and not df.empty:
+                news_str += f"## A股市场概况 ({curr_date})\n\n"
+                news_str += f"涨停家数: {len(df)} 只\n"
+                industries = df["所属行业"].value_counts().head(5) if "所属行业" in df.columns else []
+                if len(industries) > 0:
+                    news_str += "\n**活跃板块 (涨停TOP5)**:\n"
+                    for ind, count in industries.items():
+                        news_str += f"- {ind}: {count}只涨停\n"
+        except Exception as e:
+            logger.warning(f"Market overview fetch failed: {e}")
 
     if not news_str:
-        return f"No global A-share news found for {curr_date}"
+        return f"No A-share market news available for {curr_date}"
 
-    start_date = start_dt.strftime("%Y-%m-%d")
     return f"## A-Share Market News, from {start_date} to {curr_date}:\n\n{news_str}"
 
 

@@ -21,6 +21,8 @@ from .managers.portfolio_manager import create_portfolio_manager
 
 from .trader.trader import create_trader
 
+from .scanner.market_scanner import create_market_scanner
+
 __all__ = [
     "AgentState",
     "create_msg_delete",
@@ -39,4 +41,5 @@ __all__ = [
     "create_sentiment_analyst",
     "create_social_media_analyst",  # deprecated; will be removed in a future version
     "create_trader",
+    "create_market_scanner",
 ]

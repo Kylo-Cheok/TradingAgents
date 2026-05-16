@@ -249,6 +249,11 @@ def format_tokens(n):
     return str(n)
 
 
+def update_progress_layout(layout, step: str, detail: str):
+    """更新布局中的进度显示"""
+    layout["status"].update(f"[yellow]{step}[/yellow] {detail}")
+
+
 def update_display(layout, spinner_text=None, stats_handler=None, start_time=None):
     # Header with welcome message
     layout["header"].update(
@@ -1252,6 +1257,145 @@ def analyze(
         n = clear_all_checkpoints(DEFAULT_CONFIG["data_cache_dir"])
         console.print(f"[yellow]Cleared {n} checkpoint(s).[/yellow]")
     run_analysis(checkpoint=checkpoint)
+
+
+@app.command()
+def a_share_full_scan(
+    max_candidates: int = typer.Option(
+        5,
+        "--max-candidates",
+        help="Maximum number of candidate stocks to analyze with full Agent workflow",
+    ),
+    trade_date: str = typer.Option(
+        None,
+        "--date",
+        help="Analysis date (YYYY-MM-DD), default is today",
+    ),
+    scan_method: str = typer.Option(
+        "agent",
+        "--scan-method",
+        help="Scanning method: 'agent' (default) or 'engineered' (manual engineering)",
+    ),
+):
+    """Full A-share market scan with multi-agent analysis workflow.
+    
+    This command:
+    1. Uses a Market Scanner Agent to analyze market sentiment and identify candidates
+    2. Runs the complete multi-agent analysis workflow on each candidate:
+       - Analyst Team (Market, News, Fundamentals)
+       - Research Team (Bull/Bear debate)
+       - Trader
+       - Risk Management (Aggressive/Conservative/Neutral debate)
+       - Portfolio Manager
+    3. Generates a comprehensive report with recommendations
+    """
+    from pathlib import Path
+    from tradingagents.graph.trading_graph import TradingAgentsGraph
+    
+    if trade_date is None:
+        trade_date = datetime.datetime.now().strftime("%Y-%m-%d")
+    
+    console.print("\n" + "=" * 60)
+    console.print("[bold green]  A股全市场扫描 - 多Agent协作分析[/bold green]")
+    console.print("=" * 60 + "\n")
+    
+    console.print("[cyan]配置信息:[/cyan]")
+    console.print(f"  扫描方式: {'Agent智能扫描' if scan_method == 'agent' else '工程化筛选'}")
+    console.print(f"  候选股票数量: {max_candidates} 只")
+    console.print(f"  分析日期: {trade_date}")
+    
+    console.print("\n[yellow]此过程将对每只候选股票运行完整的Agent分析流程[/yellow]")
+    console.print("[yellow]预计耗时: 每只股票约3-5分钟[/yellow]")
+    
+    proceed = typer.prompt("\n是否继续?", default="Y").strip().upper()
+    
+    if proceed not in ("Y", "YES", ""):
+        console.print("[yellow]已取消扫描[/yellow]")
+        return
+    
+    console.print("\n[bold green]开始全市场扫描...[/bold green]\n")
+    
+    config = DEFAULT_CONFIG.copy()
+    selected_analysts = ["market", "news", "fundamentals"]
+    stats_handler = StatsCallbackHandler()
+    
+    graph = TradingAgentsGraph(
+        selected_analysts,
+        config=config,
+        debug=True,
+        callbacks=[stats_handler],
+    )
+    
+    message_buffer.init_for_analysis(selected_analysts)
+    
+    start_time = time.time()
+    
+    def show_progress(step: str, detail: str):
+        """显示进度到终端"""
+        now = datetime.datetime.now().strftime("%H:%M:%S")
+        console.print(f"[dim]{now}[/dim] [{step}] {detail}")
+    
+    try:
+        if scan_method == "agent":
+            from tradingagents.dataflows.a_share_full_scan import run_full_market_scan_with_agent
+            
+            console.print("\n[cyan]═══════════════════════════════════════════════════════════[/cyan]")
+            console.print("[bold]▶ Step 1/3: Market Scanner Agent 分析市场中...[/bold]")
+            console.print("[cyan]═══════════════════════════════════════════════════════════[/cyan]\n")
+            
+            report = run_full_market_scan_with_agent(
+                trading_graph=graph,
+                scanner_llm=graph.quick_thinking_llm,
+                trade_date=trade_date,
+                max_candidates=max_candidates,
+                on_progress=show_progress,
+            )
+        else:
+            from tradingagents.dataflows.a_share_full_scan import run_full_market_scan_engineered
+            
+            console.print("\n[cyan]═══════════════════════════════════════════════════════════[/cyan]")
+            console.print("[bold]▶ Step 1/4: 工程化筛选候选股票中...[/bold]")
+            console.print("[cyan]═══════════════════════════════════════════════════════════[/cyan]\n")
+            
+            report = run_full_market_scan_engineered(
+                trading_graph=graph,
+                trade_date=trade_date,
+                max_candidates=max_candidates,
+                on_progress=show_progress,
+            )
+            if not report or "市场情绪不佳" in report or "暂无符合" in report:
+                console.print(f"[yellow]{report}[/yellow]")
+                return
+            
+            elapsed = time.time() - start_time
+            console.print(f"\n[dim]⏱ 耗时: {elapsed:.1f} 秒[/dim]")
+            console.print("[green]✅ 分析完成![/green]\n")
+            
+            console.print("\n" + "=" * 60)
+            console.print(Markdown(report))
+            console.print("=" * 60)
+        
+        save_choice = typer.prompt("\n是否保存报告?", default="Y").strip().upper()
+        
+        if save_choice in ("Y", "YES", ""):
+            timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            default_path = Path.cwd() / "reports" / f"a_share_scan_{timestamp}"
+            save_path_str = typer.prompt(
+                "保存路径 (按Enter使用默认)",
+                default=str(default_path)
+            ).strip()
+            
+            save_path = Path(save_path_str)
+            save_path.mkdir(parents=True, exist_ok=True)
+            
+            (save_path / "full_scan_report.md").write_text(report, encoding="utf-8")
+            
+            console.print(f"[green]✓ 报告已保存至:[/green] {save_path / 'full_scan_report.md'}")
+    
+    except Exception as e:
+        console.print(f"\n[bold red]扫描失败:[/bold red] {e}")
+        import traceback
+        console.print(traceback.format_exc())
 
 
 if __name__ == "__main__":
