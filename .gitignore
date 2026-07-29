@@ -218,6 +218,7 @@ __marimo__/
 # Cache
 **/data_cache/
 
-# Reports
-reports
-.claude
+# Enterprise env file (secrets), generated run reports, and local agent metadata
+.env.enterprise
+reports/
+.claude/

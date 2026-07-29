@@ -1,16 +1,29 @@
-import time
 import logging
+import os
+import time
+from typing import Annotated
 
 import pandas as pd
 import yfinance as yf
-from yfinance.exceptions import YFRateLimitError
 from stockstats import wrap
-from typing import Annotated
-import os
+from yfinance.exceptions import YFRateLimitError
+
 from .config import get_config
+from .symbol_utils import NoMarketDataError, normalize_symbol
 from .utils import safe_ticker_component
 
 logger = logging.getLogger(__name__)
+
+# A vendor's latest OHLCV row this many calendar days before the requested date
+# is treated as stale. Generous enough to span long holiday weekends, tight
+# enough to catch the year-old frames yfinance occasionally returns (#1021).
+MAX_OHLCV_STALE_DAYS = 10
+
+# How long a same-day cache that does not yet reach the requested day may be
+# reused before it is refetched (#1150). Short enough that an intraday run picks
+# up today's close soon after it publishes, long enough that a day with no bar
+# at all (weekend, holiday) cannot trigger a download on every call.
+OHLCV_CACHE_TTL_SECONDS = 900
 
 
 def yf_retry(func, max_retries=3, base_delay=2.0):
@@ -32,8 +45,24 @@ def yf_retry(func, max_retries=3, base_delay=2.0):
                 raise
 
 
+def _ensure_date_column(data: pd.DataFrame) -> pd.DataFrame:
+    """Normalize the date column to ``Date``.
+
+    Some yfinance builds leave the index unnamed (so ``reset_index()`` yields
+    ``index``) or use ``Datetime`` for intraday data. Rename the first
+    date-like column so indicators don't silently drop when it isn't ``Date``.
+    """
+    if "Date" in data.columns:
+        return data
+    for candidate in ("index", "Datetime", "date"):
+        if candidate in data.columns:
+            return data.rename(columns={candidate: "Date"})
+    return data
+
+
 def _clean_dataframe(data: pd.DataFrame) -> pd.DataFrame:
     """Normalize a stock DataFrame for stockstats: parse dates, drop invalid rows, fill price gaps."""
+    data = _ensure_date_column(data)
     data["Date"] = pd.to_datetime(data["Date"], errors="coerce")
     data = data.dropna(subset=["Date"])
 
@@ -47,50 +76,49 @@ def _clean_dataframe(data: pd.DataFrame) -> pd.DataFrame:
 
 def _convert_a_share_to_yfinance(symbol: str) -> str:
     """Convert A-share symbol to yfinance format.
-    
+
     yfinance uses:
     - .SS for Shanghai (6xxxxxx, 688xxx)
     - .SZ for Shenzhen (0xxxxxx, 300xxx)
     - .BJ for Beijing (8xxxxxx, 4xxxxxx)
     """
     from .akshare_data import _normalize_a_share_symbol
-    
+
     code = _normalize_a_share_symbol(symbol)
-    
+
     if code.startswith("6"):
         # Shanghai (including STAR Market 688xxx)
         return f"{code}.SS"
-    elif code.startswith("0") or code.startswith("3"):
+    if code.startswith("0") or code.startswith("3"):
         # Shenzhen (including ChiNext 300xxx)
         return f"{code}.SZ"
-    elif code.startswith("8") or code.startswith("4"):
+    if code.startswith("8") or code.startswith("4"):
         # Beijing Stock Exchange
         return f"{code}.BJ"
-    else:
-        return symbol
+    return symbol
 
 
 def _load_ohlcv_a_stock_data(symbol: str, start_str: str, end_str: str) -> pd.DataFrame:
     """使用 a_stock_data 模块获取 OHLCV 数据 (mootdx + 腾讯财经)"""
-    from .a_stock_data import get_mootdx_klines
     from datetime import datetime
-    
+    from .a_stock_data import get_mootdx_klines
+
     # 计算需要的天数
     try:
         start_dt = datetime.strptime(start_str, "%Y-%m-%d")
         end_dt = datetime.strptime(end_str, "%Y-%m-%d")
         days_diff = (end_dt - start_dt).days
         offset = max(days_diff + 30, 100)
-    except:
+    except ValueError:
         offset = 200
-    
+
     # 使用 mootdx 获取 K线
     df = get_mootdx_klines(symbol, offset=offset)
-    
+
     # 按日期过滤
     if len(df) > 0:
         df = df[(df["Date"] >= start_str) & (df["Date"] <= end_str)]
-    
+
     return df
 
 
@@ -121,6 +149,77 @@ def _load_ohlcv_akshare(symbol: str, start_str: str, end_str: str) -> pd.DataFra
     return df
 
 
+def _coerce_ohlcv_dates(data: pd.DataFrame) -> pd.Series:
+    """Return parsed dates from an OHLCV frame, whether Date is a column or the index."""
+    if "Date" in data.columns:
+        return pd.to_datetime(data["Date"], errors="coerce").dropna()
+    # yfinance keeps the dates in the index (a DatetimeIndex, sometimes unnamed).
+    if isinstance(data.index, pd.DatetimeIndex):
+        return pd.Series(pd.to_datetime(data.index, errors="coerce")).dropna()
+    # Fallback: expose the index and look for any date-like column.
+    df = data.reset_index()
+    for col in ("Date", "Datetime", "date", "index"):
+        if col in df.columns:
+            parsed = pd.to_datetime(df[col], errors="coerce").dropna()
+            if not parsed.empty:
+                return parsed
+    return pd.Series(dtype="datetime64[ns]")
+
+
+def _assert_ohlcv_not_stale(
+    data: pd.DataFrame,
+    curr_date: str,
+    symbol: str,
+    canonical: str | None = None,
+    *,
+    max_stale_days: int = MAX_OHLCV_STALE_DAYS,
+) -> None:
+    """Reject OHLCV whose latest row is far older than curr_date.
+
+    Raises NoMarketDataError (with a stale-specific detail) so the router treats
+    it like any other "no usable data from this vendor" — try the next vendor,
+    then emit one clear unavailable signal. Empty frames are left to the
+    caller's existing no-data handling; this guards only the dangerous case of
+    present-but-stale rows (a vendor returning a year-old frame that would
+    otherwise feed wrong prices to the agent, #1021).
+    """
+    if data is None or data.empty:
+        return
+    requested = pd.to_datetime(curr_date, errors="coerce")
+    if pd.isna(requested):
+        return
+    requested = requested.normalize()
+    dates = _coerce_ohlcv_dates(data)
+    if dates.empty:
+        return
+    latest = dates.max().normalize()
+    stale_days = (requested - latest).days
+    if stale_days > max_stale_days:
+        raise NoMarketDataError(
+            symbol,
+            canonical,
+            f"latest row is {latest.date()}, {stale_days} days before the "
+            f"requested {requested.date()} (stale) — refusing to use it",
+        )
+
+
+def _needs_same_day_refresh(data_file, curr_date_dt, today_date) -> bool:
+    """Whether a cached frame must be refetched to reflect the requested day.
+
+    The cache file is keyed per day, so without this a run started before the
+    day's bar was final keeps serving that snapshot to every later run (#1150).
+    Two distinct staleness cases exist for a current-day request: the bar may be
+    missing entirely, or present but still in progress — Yahoo publishes a
+    partial daily candle during market hours, whose ``Close`` is not the closing
+    price. Row inspection cannot tell a partial bar from a final one, so the TTL
+    governs every current-day cache. Historical requests always reuse the cache,
+    since those rows are immutable.
+    """
+    if curr_date_dt.date() < today_date.date():
+        return False
+    return time.time() - os.path.getmtime(data_file) > OHLCV_CACHE_TTL_SECONDS
+
+
 def load_ohlcv(symbol: str, curr_date: str) -> pd.DataFrame:
     """Fetch OHLCV data with caching, filtered to prevent look-ahead bias.
 
@@ -128,24 +227,30 @@ def load_ohlcv(symbol: str, curr_date: str) -> pd.DataFrame:
     subsequent calls the cache is reused. Rows after curr_date are
     filtered out so backtests never see future prices.
 
-    Automatically routes A-share tickers to AKShare instead of yfinance.
+    A-share tickers use a_stock_data first, then AKShare, then yfinance's
+    exchange-suffixed symbol as a final fallback.
     """
     from .akshare_data import _is_a_share_ticker
 
-    # Reject ticker values that would escape the cache directory when
+    # Resolve broker/forex symbols (XAUUSD+ -> GC=F) to Yahoo's convention,
+    # then reject values that would escape the cache directory when
     # interpolated into the cache filename (e.g. ``../../tmp/x``).
-    safe_symbol = safe_ticker_component(symbol)
+    is_a_share = _is_a_share_ticker(symbol)
+    canonical = _convert_a_share_to_yfinance(symbol) if is_a_share else normalize_symbol(symbol)
+    safe_symbol = safe_ticker_component(canonical)
 
     config = get_config()
     curr_date_dt = pd.to_datetime(curr_date)
 
-    # Cache uses a fixed window (5y to today) so one file per symbol
+    # Cache uses a fixed window (5y to today) so one file per symbol.
     today_date = pd.Timestamp.today()
     start_date = today_date - pd.DateOffset(years=5)
     start_str = start_date.strftime("%Y-%m-%d")
-    end_str = today_date.strftime("%Y-%m-%d")
+    # yfinance ``end`` is EXCLUSIVE; request tomorrow so today's row is included
+    # when curr_date is the current day (#986). Look-ahead is still prevented by
+    # the curr_date filter below.
+    end_str = (today_date + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
 
-    is_a_share = _is_a_share_ticker(symbol)
     cache_suffix = "AKShare" if is_a_share else "YFin"
 
     os.makedirs(config["data_cache_dir"], exist_ok=True)
@@ -154,61 +259,65 @@ def load_ohlcv(symbol: str, curr_date: str) -> pd.DataFrame:
         f"{safe_symbol}-{cache_suffix}-data-{start_str}-{end_str}.csv",
     )
 
+    # A cached file may be empty if a prior fetch failed (unknown symbol,
+    # transient rate limit). Treat an empty/columnless cache as a miss and
+    # re-fetch rather than serving the poisoned file forever.
+    data = None
     if os.path.exists(data_file):
-        data = pd.read_csv(data_file, on_bad_lines="skip", encoding="utf-8")
-    else:
+        cached = pd.read_csv(data_file, on_bad_lines="skip", encoding="utf-8")
+        # Serve the cache only when it is usable and not a stale snapshot of the
+        # day being requested (#1150); otherwise fall through and refetch.
+        if (
+            not cached.empty
+            and "Close" in cached.columns
+            and not _needs_same_day_refresh(data_file, curr_date_dt, today_date)
+        ):
+            data = cached
+
+    if data is None:
+        downloaded = None
         if is_a_share:
-            data = None
-            # 1. 优先尝试 a_stock_data (mootdx + 腾讯财经)
-            try:
-                logger.info(f"使用 a_stock_data 获取 {symbol} 数据")
-                data = _load_ohlcv_a_stock_data(symbol, start_str, end_str)
-                if len(data) == 0:
-                    raise RuntimeError("a_stock_data 返回空数据")
-            except Exception as e:
-                logger.warning(f"a_stock_data 失败: {e}")
-                data = None
-            
-            # 2. 其次尝试 akshare
-            if data is None or len(data) == 0:
+            for label, loader in (
+                ("a_stock_data", _load_ohlcv_a_stock_data),
+                ("akshare", _load_ohlcv_akshare),
+            ):
                 try:
-                    logger.info(f"使用 akshare 获取 {symbol} 数据")
-                    data = _load_ohlcv_akshare(symbol, start_str, end_str)
-                    if len(data) == 0:
-                        raise RuntimeError("akshare 返回空数据")
-                except Exception as e:
-                    logger.warning(f"akshare 失败: {e}")
-                    data = None
-            
-            # 3. 最后回退到 yfinance
-            if data is None or len(data) == 0:
-                logger.info(f"回退到 yfinance 获取 {symbol} 数据")
-                yf_symbol = _convert_a_share_to_yfinance(symbol)
-                data = yf_retry(lambda: yf.download(
-                    yf_symbol,
-                    start=start_str,
-                    end=end_str,
-                    multi_level_index=False,
-                    progress=False,
-                    auto_adjust=True,
-                ))
-                data = data.reset_index()
-        else:
-            data = yf_retry(lambda: yf.download(
-                symbol,
+                    logger.info("Fetching %s OHLCV for %s via %s", "A-share", symbol, label)
+                    candidate = loader(symbol, start_str, end_str)
+                    if candidate is None or candidate.empty:
+                        raise RuntimeError(f"{label} returned no rows")
+                    downloaded = candidate
+                    break
+                except Exception as exc:  # noqa: BLE001 — try next configured A-share source
+                    logger.warning("%s failed for %s: %s", label, symbol, exc)
+
+        if downloaded is None:
+            downloaded = yf_retry(lambda: yf.download(
+                canonical,
                 start=start_str,
                 end=end_str,
                 multi_level_index=False,
                 progress=False,
                 auto_adjust=True,
             ))
-            data = data.reset_index()
-        data.to_csv(data_file, index=False, encoding="utf-8")
+
+        downloaded = _ensure_date_column(downloaded.reset_index())
+        # Only cache real data — never persist an empty frame.
+        if downloaded.empty or "Close" not in downloaded.columns:
+            raise NoMarketDataError(
+                symbol, canonical, "Yahoo Finance returned no rows"
+            )
+        downloaded.to_csv(data_file, index=False, encoding="utf-8")
+        data = downloaded
 
     data = _clean_dataframe(data)
 
     # Filter to curr_date to prevent look-ahead bias in backtesting
     data = data[data["Date"] <= curr_date_dt]
+
+    # Reject a stale frame (latest row far older than curr_date) rather than
+    # feeding year-old prices into indicators (#1021).
+    _assert_ohlcv_not_stale(data, curr_date, symbol, canonical)
 
     return data
 
