@@ -10,6 +10,7 @@ from .a_stock_scanner import (
     scan_short_term_candidates,
     generate_trading_recommendation,
 )
+from .a_share_sentiment import fetch_a_share_sentiment
 
 __all__ = [
     "analyze_market_sentiment",
@@ -20,4 +21,5 @@ __all__ = [
     "get_daily_limit_up_stocks",
     "scan_short_term_candidates",
     "generate_trading_recommendation",
+    "fetch_a_share_sentiment",
 ]

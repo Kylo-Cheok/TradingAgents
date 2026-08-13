@@ -1,12 +1,18 @@
+import sys
+import types
 import unittest
+from unittest import mock
+
+import pandas as pd
 import pytest
 
+from tradingagents.dataflows import a_stock_data
+from tradingagents.dataflows.a_stock_data import get_prefix
 from tradingagents.dataflows.akshare_data import (
     _is_a_share_ticker,
     _normalize_a_share_symbol,
 )
 from tradingagents.dataflows.interface import VENDOR_METHODS
-from tradingagents.dataflows.a_stock_data import get_prefix
 
 
 @pytest.mark.unit
@@ -91,6 +97,55 @@ class ASharePrefixTests(unittest.TestCase):
         """Beijing codes should get 'bj' prefix."""
         self.assertEqual(get_prefix("830799"), "bj")
         self.assertEqual(get_prefix("430047"), "bj")
+
+
+@pytest.mark.unit
+class MootdxServerSelectionTests(unittest.TestCase):
+    def test_empty_bestip_uses_first_builtin_hq_server(self):
+        bars = pd.DataFrame(
+            [
+                {
+                    "datetime": "2026-08-07",
+                    "open": 10.0,
+                    "high": 11.0,
+                    "low": 9.5,
+                    "close": 10.5,
+                    "vol": 1000,
+                    "amount": 2000,
+                }
+            ]
+        )
+        quotes = mock.Mock()
+        quotes.bars.return_value = bars
+        factory = mock.Mock(return_value=quotes)
+
+        def fake_config_get(key, default=None):
+            if key == "BESTIP.HQ":
+                return ""
+            if key == "SERVER.HQ":
+                return [("上海双线主站", "1.2.3.4", 7709)]
+            return default
+
+        mootdx_module = types.ModuleType("mootdx")
+        quotes_module = types.ModuleType("mootdx.quotes")
+        config_module = types.ModuleType("mootdx.config")
+        quotes_module.Quotes = types.SimpleNamespace(factory=factory)
+        config_module.get = fake_config_get
+        mootdx_module.config = config_module
+
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "mootdx": mootdx_module,
+                "mootdx.quotes": quotes_module,
+                "mootdx.config": config_module,
+            },
+        ):
+            df = a_stock_data.get_mootdx_klines("688169", offset=1)
+
+        factory.assert_called_once_with(market="std", server=("1.2.3.4", 7709))
+        quotes.bars.assert_called_once_with(symbol="688169", category=4, offset=1)
+        self.assertEqual(df.iloc[0]["Date"], "2026-08-07")
 
 
 @pytest.mark.unit

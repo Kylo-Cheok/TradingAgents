@@ -118,6 +118,23 @@ class VendorRoutingTests(unittest.TestCase):
                 self.assertRaises(ValueError):
             interface.route_to_vendor("get_stock_data", "AAPL", "2026-01-01", "2026-01-10")
 
+    def test_multiple_core_vendor_errors_are_summarized(self):
+        # A-share default routing can try several data sources. If all fail,
+        # surface the whole chain so users do not see only the first vendor's
+        # local/config error and miss later network/rate-limit failures.
+        set_config({"data_vendors": {"core_stock_apis": "default"}})
+        with self._route(
+            {
+                "a_stock_data": _raises(ValueError("mootdx BESTIP empty")),
+                "akshare": _raises(RuntimeError("remote disconnected")),
+            }
+        ), self.assertRaises(RuntimeError) as ctx:
+            interface.route_to_vendor("get_stock_data", "688169", "2026-01-01", "2026-01-10")
+        message = str(ctx.exception)
+        self.assertIn("All vendors failed for 'get_stock_data'", message)
+        self.assertIn("a_stock_data: ValueError: mootdx BESTIP empty", message)
+        self.assertIn("akshare: RuntimeError: remote disconnected", message)
+
 
 if __name__ == "__main__":
     unittest.main()

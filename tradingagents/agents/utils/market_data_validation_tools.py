@@ -20,4 +20,11 @@ def get_verified_market_snapshot(
     price levels, Bollinger bands, RSI, MACD, moving averages, support /
     resistance, or historical comparisons, and treat it as the source of truth.
     """
-    return build_verified_market_snapshot(symbol, curr_date, look_back_days)
+    try:
+        return build_verified_market_snapshot(symbol, curr_date, look_back_days)
+    except Exception as e:
+        return (
+            f"DATA_UNAVAILABLE: verified market snapshot for '{symbol}' on "
+            f"{curr_date} could not be retrieved ({e}). Proceed without exact "
+            "OHLCV or indicator claims; do not fabricate market data."
+        )

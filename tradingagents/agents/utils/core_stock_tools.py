@@ -21,4 +21,11 @@ def get_stock_data(
     Returns:
         str: A formatted dataframe containing the stock price data for the specified ticker symbol in the specified date range.
     """
-    return route_to_vendor("get_stock_data", symbol, start_date, end_date)
+    try:
+        return route_to_vendor("get_stock_data", symbol, start_date, end_date)
+    except Exception as e:
+        return (
+            f"DATA_UNAVAILABLE: stock price data for '{symbol}' from {start_date} "
+            f"to {end_date} could not be retrieved ({e}). Proceed without price "
+            "data; do not fabricate OHLCV values."
+        )

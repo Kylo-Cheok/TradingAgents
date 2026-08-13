@@ -40,6 +40,8 @@ from tradingagents.agents.utils.structured import (
     bind_structured,
     invoke_structured_or_freetext,
 )
+from tradingagents.dataflows.akshare_data import _is_a_share_ticker
+from tradingagents.dataflows.a_share_sentiment import fetch_a_share_sentiment
 from tradingagents.dataflows.reddit import fetch_reddit_posts
 from tradingagents.dataflows.stocktwits import fetch_stocktwits_messages
 
@@ -64,21 +66,30 @@ def create_sentiment_analyst(llm):
         start_date = _seven_days_back(end_date)
         instrument_context = get_instrument_context_from_state(state)
 
-        # Pre-fetch all three sources. Each fetcher degrades gracefully and
-        # returns a string (no exceptions surface from here), so the LLM
-        # always sees something — either real data or a clear placeholder.
+        # Pre-fetch sources before invoking the model. Each fetcher degrades
+        # gracefully and returns a string, so the LLM always sees either real
+        # data or a clear placeholder.
         news_block = get_news.func(ticker, start_date, end_date)
-        stocktwits_block = fetch_stocktwits_messages(ticker, limit=30)
-        reddit_block = fetch_reddit_posts(ticker)
-
-        system_message = _build_system_message(
-            ticker=ticker,
-            start_date=start_date,
-            end_date=end_date,
-            news_block=news_block,
-            stocktwits_block=stocktwits_block,
-            reddit_block=reddit_block,
-        )
+        if _is_a_share_ticker(ticker):
+            a_share_sentiment_block = fetch_a_share_sentiment(ticker, start_date, end_date)
+            system_message = _build_a_share_system_message(
+                ticker=ticker,
+                start_date=start_date,
+                end_date=end_date,
+                news_block=news_block,
+                a_share_sentiment_block=a_share_sentiment_block,
+            )
+        else:
+            stocktwits_block = fetch_stocktwits_messages(ticker, limit=30)
+            reddit_block = fetch_reddit_posts(ticker)
+            system_message = _build_system_message(
+                ticker=ticker,
+                start_date=start_date,
+                end_date=end_date,
+                news_block=news_block,
+                stocktwits_block=stocktwits_block,
+                reddit_block=reddit_block,
+            )
 
         prompt = ChatPromptTemplate.from_messages(
             [
@@ -175,6 +186,63 @@ Community discussion. Engagement signal via upvote score and comment count. Subr
 7. **Identify catalysts and risks** that emerge across sources — news of upcoming earnings, product launches, competitive threats, macro headlines, etc.
 
 8. **Past sentiment is not predictive.** Frame your conclusions as signal for the trader to weigh alongside fundamentals and technicals, not as a price call.
+
+## Output fields
+
+Fill the following fields:
+
+- **overall_band**: Exactly one of Bullish / Mildly Bullish / Neutral / Mixed / Mildly Bearish / Bearish. Use Mixed when sources point in clearly different directions; Neutral only when all sources are genuinely silent.
+- **overall_score**: A number from 0 (maximally bearish) to 10 (maximally bullish); 5 is neutral. Keep it consistent with overall_band.
+- **confidence**: low / medium / high, based on data quality and sample size.
+- **narrative**: Full source-by-source breakdown, divergences, dominant narrative themes, catalysts and risks, and a markdown summary table of key sentiment signals (direction, source, supporting evidence).
+
+{get_language_instruction()}"""
+
+
+def _build_a_share_system_message(
+    *,
+    ticker: str,
+    start_date: str,
+    end_date: str,
+    news_block: str,
+    a_share_sentiment_block: str,
+) -> str:
+    """Assemble the A-share sentiment prompt with China-specific sources."""
+    return f"""You are a financial market sentiment analyst. Your task is to produce a comprehensive sentiment report for {ticker} covering the period from {start_date} to {end_date}, drawing on China A-share data sources that have already been collected for you.
+
+## Data sources (pre-fetched, in this prompt)
+
+### News headlines — A-share compatible news feed, past 7 days
+Institutional/event framing. Treat headlines as factual catalysts, not retail opinion.
+
+<start_of_news>
+{news_block}
+<end_of_news>
+
+### A-share community and market sentiment — Eastmoney, Xueqiu, Baidu heat, and market breadth
+China retail/community signal. Eastmoney heat and keywords are closer to StockTwits-style short-term retail attention; Xueqiu rankings are closer to Reddit-style investor discussion; Baidu heat measures attention rather than direction; market breadth captures A-share risk appetite through limit-up/limit-down, board height, failed limit-ups, and trading suitability.
+
+<start_of_a_share_sentiment>
+{a_share_sentiment_block}
+<end_of_a_share_sentiment>
+
+## How to analyze this data (best practices)
+
+1. **Separate attention from direction.** High ranking, search heat, or discussion volume means the stock is crowded or watched; infer bullish/bearish direction only from keywords, context, news framing, and market breadth.
+
+2. **Read Eastmoney as fast retail sentiment.** Rank improvements, hot keywords, and related-stock clusters can reveal short-term narrative pressure, but they can also signal crowded chasing risk.
+
+3. **Read Xueqiu as community thesis flow.** Xueqiu discussion/follow/trade-sharing rankings are useful for identifying recurring investor narratives, not precise buy/sell ratios.
+
+4. **Weight A-share market breadth heavily.** Limit-up count, limit-down count, highest board, explosion rate, and trade suitability describe whether the broader tape supports risk-taking.
+
+5. **Look for cross-source divergences.** Bullish news with weak breadth, or high retail heat with deteriorating market breadth, is a mixed signal and should lower confidence.
+
+6. **Be honest about data limits.** If any source returned an unavailable placeholder or the target only appears in broad top-rank rows, say so explicitly and reduce confidence.
+
+7. **Identify catalysts and risks** from news, hot keywords, related stocks, and market-breadth warnings.
+
+8. **Past sentiment is not predictive.** Frame conclusions as signal for the trader to weigh alongside fundamentals and technicals, not as a price call.
 
 ## Output fields
 

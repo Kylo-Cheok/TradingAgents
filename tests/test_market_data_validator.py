@@ -74,3 +74,26 @@ class TestTool:
             {"symbol": "COF", "curr_date": "2026-05-20"}
         )
         assert "Verified market data snapshot for COF" in out
+
+    def test_tool_returns_sentinel_when_snapshot_unavailable(self, monkeypatch):
+        from tradingagents.agents.utils import market_data_validation_tools
+        from tradingagents.agents.utils.market_data_validation_tools import (
+            get_verified_market_snapshot,
+        )
+
+        def fail_snapshot(symbol, curr_date, look_back_days):
+            raise RuntimeError("all OHLCV sources failed")
+
+        monkeypatch.setattr(
+            market_data_validation_tools,
+            "build_verified_market_snapshot",
+            fail_snapshot,
+        )
+
+        out = get_verified_market_snapshot.invoke(
+            {"symbol": "688169", "curr_date": "2026-08-10"}
+        )
+
+        assert "DATA_UNAVAILABLE" in out
+        assert "688169" in out
+        assert "all OHLCV sources failed" in out

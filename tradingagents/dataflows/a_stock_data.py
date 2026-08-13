@@ -3,14 +3,14 @@ A 股全栈数据模块 - 基于 https://github.com/simonlin1212/a-stock-data
 整合 mootdx (K线) + 腾讯财经 (PE/PB/市值/换手率) 等稳定数据源
 """
 
-import time
 import logging
 import urllib.request
-from typing import Optional, Dict, Any, List
 from datetime import datetime, timedelta
+from typing import Any, Dict, List, Optional
+
 import pandas as pd
 
-from .akshare_data import _is_a_share_ticker, _normalize_a_share_symbol
+from .akshare_data import _normalize_a_share_symbol
 
 logger = logging.getLogger(__name__)
 
@@ -111,10 +111,12 @@ def get_mootdx_klines(code: str, offset: int = 100, category: int = 4) -> pd.Dat
         raise RuntimeError("需要安装 mootdx: pip install mootdx")
     
     code = _normalize_a_share_symbol(code)
-    prefix = get_prefix(code)
-    market = 1 if prefix == "sh" else 0
-    
-    client = Quotes.factory(market='std')
+
+    server = _get_mootdx_hq_server()
+    factory_kwargs = {"market": "std"}
+    if server is not None:
+        factory_kwargs["server"] = server
+    client = Quotes.factory(**factory_kwargs)
     klines = client.bars(symbol=code, category=category, offset=offset)
     
     if klines is None or len(klines) == 0:
@@ -147,6 +149,28 @@ def get_mootdx_klines(code: str, offset: int = 100, category: int = 4) -> pd.Dat
             df[col] = 0
     
     return df[["Date", "Open", "High", "Low", "Close", "Volume", "Amount"]].sort_values("Date")
+
+
+def _get_mootdx_hq_server() -> tuple[str, int] | None:
+    """Return a usable mootdx HQ server when BESTIP is blank."""
+    try:
+        from mootdx import config as mootdx_config
+    except ImportError:
+        return None
+
+    bestip = mootdx_config.get("BESTIP.HQ")
+    if isinstance(bestip, (tuple, list)) and len(bestip) == 2:
+        return bestip[0], int(bestip[1])
+
+    servers = mootdx_config.get("SERVER.HQ", [])
+    if not servers:
+        return None
+    first = servers[0]
+    if isinstance(first, (tuple, list)) and len(first) >= 3:
+        return first[1], int(first[2])
+    if isinstance(first, (tuple, list)) and len(first) == 2:
+        return first[0], int(first[1])
+    return None
 
 
 def get_stock_data_a_stock(symbol: str, start_date: str, end_date: str) -> str:
