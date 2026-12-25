@@ -280,10 +280,10 @@ export function aShareProvider({
         },
       },
       statements: {
-        async statement(symbol, { statement, periodType, limit, after }, call) {
+        async statement(symbol, { statement, periodType, limit, cursor }, call) {
           const target = listing(symbol);
           currentOnly();
-          if (after && !isCalendarDate(after))
+          if (cursor && !isCalendarDate(cursor))
             throw new DataError("invalid", "Invalid A-share statement cursor", { source: SINA });
           if (periodType === "quarterly" && statement !== "balance_sheet")
             throw new DataError(
@@ -313,7 +313,7 @@ export function aShareProvider({
               (r) =>
                 isCalendarDate(r.end) &&
                 (periodType !== "annual" || r.date_type === 4) &&
-                (!after || r.end < after),
+                (!cursor || r.end < cursor),
             )
             .sort((a, b) => b.end.localeCompare(a.end));
           const periods = matches.slice(0, limit).map((r) => {
@@ -335,7 +335,7 @@ export function aShareProvider({
           });
           return {
             instrument: instrument(target),
-            succession: { registrants: [], stopsAt: [] },
+            registrants: [],
             periods,
             next_cursor: matches.length > limit ? (periods.at(-1)?.period_end ?? null) : null,
           };
@@ -343,10 +343,10 @@ export function aShareProvider({
       },
       news: {
         async articles(
-          { symbol, query, since, until, limit, after, topic, eventType, sentiment, impact },
+          { symbol, query, since, until, limit, cursor, topic, eventType, sentiment, impact },
           call,
         ) {
-          if (!symbol || query || after || topic || eventType || sentiment || impact)
+          if (!symbol || query || cursor || topic || eventType || sentiment || impact)
             throw new DataError(
               "unsupported",
               "Eastmoney offers recent A-share headlines by symbol, with date filtering only",

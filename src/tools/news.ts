@@ -63,8 +63,8 @@ export function newsTool(news: News) {
     description:
       "News articles, newest first: the market's latest (no symbol or query), about one company (symbol), matching a " +
       "question (query), narrowed by topic, event type, tone or expected impact. Each has its id, publisher, time, " +
-      "link, a short summary, and its tone and impact when available. Eastmoney's A-share coverage is limited to " +
-      "recent headlines by symbol without pagination or full-article lookup. Other sources page with `after`.",
+      "link, a short summary, and its tone and impact when available. Page with `cursor` or use article for details. " +
+      "Eastmoney provides recent A-share headlines by symbol with date filters only, without pagination or article lookup.",
     kind: "data",
     parallelSafe: true,
     input: z.object({
@@ -86,7 +86,7 @@ export function newsTool(news: News) {
       sentiment: z.enum(NEWS_SENTIMENTS).optional(),
       impact: z.enum(NEWS_IMPACTS).optional().describe("Only articles of this expected market impact"),
       limit: z.number().int().min(1).max(10).default(8),
-      after: z
+      cursor: z
         .string()
         .min(1)
         .optional()
@@ -96,7 +96,7 @@ export function newsTool(news: News) {
     // Under its count: the newest articles, each its day, publisher and headline.
     preview: [hint(OUT, { list: "articles", fields: ["published_at", "publisher", "title"] })],
     async run(
-      { symbol, query, since, until, limit, after, topic, event_type, sentiment, impact },
+      { symbol, query, since, until, limit, cursor, topic, event_type, sentiment, impact },
       { signal },
     ) {
       const sourced = await news.articles(
@@ -110,7 +110,7 @@ export function newsTool(news: News) {
           ...(query ? { query } : {}),
           ...(since ? { since } : {}),
           ...(until ? { until } : {}),
-          ...(after ? { after } : {}),
+          ...(cursor ? { cursor } : {}),
         },
         { signal },
       );
@@ -125,20 +125,20 @@ export function newsTool(news: News) {
         summary: article.annotations?.summary ?? null,
         url: article.url ?? null,
       }));
-      const cursor = sourced.data.next_cursor ?? null;
+      const next_cursor = sourced.data.next_cursor ?? null;
       return {
         payload: {
           ...(symbol ? { symbol } : {}),
           ...(query ? { query } : {}),
           ...(until ? { until } : {}),
           articles,
-          next_cursor: cursor,
+          next_cursor,
         },
         provenance: provenanceOf(sourced, { subject: symbol }),
         summary: message("tool.articles", {
           count: articles.length,
           ...(symbol ? { symbol } : {}),
-          more: Boolean(cursor),
+          more: Boolean(next_cursor),
         }),
       };
     },
@@ -156,7 +156,7 @@ export function newsTool(news: News) {
           ...(article.url ? [`  ${oneLine(article.url)}`] : []),
         ].join("\n");
       });
-      const next = next_cursor ? [`more: news with after=${next_cursor} and the same filters`] : [];
+      const next = next_cursor ? [`more: news with cursor=${next_cursor} and the same filters`] : [];
       return [
         ...head,
         ...shownOf(rows, roomIn(room, head, next), id ? referenceTo(id, "articles") : undefined),

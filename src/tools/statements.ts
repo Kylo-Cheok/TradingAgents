@@ -10,13 +10,13 @@ import { defineTool } from "./tool.js";
 import {
   amount,
   fieldNotes,
+  filerNotes,
   fitting,
   instrumentLine,
   oneLine,
   provenanceOf,
   roomIn,
   shownOf,
-  successionNotes,
   symbol,
 } from "./tool-text.js";
 
@@ -56,10 +56,10 @@ export function statementsTool(statements: Statements) {
   return defineTool({
     name: "statements",
     description:
-      "Financial statements of a US-listed company from SEC filings, or mainland A-share reports from Sina Finance, newest first. " +
-      "A-share income and cash-flow reports support annual periods only because interim values are cumulative. " +
-      "Up to 3 periods per call; page with `after`. Every line can be referenced, such as " +
-      `${referenceTo("e4", "periods[0].lines")}. Only add quarters for a trailing total when they are discrete, not cumulative.`,
+      "One financial statement, newest period first, from a US-listed company's SEC filings or from Sina Finance for " +
+      "mainland A-shares. A-share income and cash-flow reports support annual periods only because interim values are cumulative. " +
+      "Up to 3 periods per call; page with `cursor`. Every line can be referenced, such as " +
+      `${referenceTo("e4", "periods[0].lines")}. Use calc to add the last four standalone quarters for trailing twelve months.`,
     kind: "data",
     parallelSafe: true,
     input: z.object({
@@ -67,19 +67,19 @@ export function statementsTool(statements: Statements) {
       statement: z.enum(["income_statement", "balance_sheet", "cash_flow"]),
       period_type: z.enum(["quarterly", "annual"]).default("quarterly"),
       periods: z.number().int().min(1).max(3).default(3).describe("How many periods, newest first"),
-      after: z
+      cursor: z
         .string()
         .min(1)
         .optional()
         .describe("The cursor a previous call returned, for the next periods"),
     }),
     output: STATEMENT,
-    label: ({ symbol, statement, period_type, after }) =>
-      `${symbol} ${statement.replaceAll("_", " ")}, ${period_type}${after ? ", more" : ""}`,
-    async run({ symbol, statement, period_type, periods, after }, { signal }) {
+    label: ({ symbol, statement, period_type, cursor }) =>
+      `${symbol} ${statement.replaceAll("_", " ")}, ${period_type}${cursor ? ", more" : ""}`,
+    async run({ symbol, statement, period_type, periods, cursor }, { signal }) {
       const sourced = await statements.statement(
         symbol,
-        { statement, periodType: period_type, limit: periods, ...(after ? { after } : {}) },
+        { statement, periodType: period_type, limit: periods, ...(cursor ? { cursor } : {}) },
         { signal },
       );
       const answer = sourced.data;
@@ -140,7 +140,7 @@ export function statementsTool(statements: Statements) {
           instrument: instrumentLine(answer.instrument),
           statement,
           period_type,
-          succession: successionNotes(answer.succession),
+          succession: filerNotes(answer.registrants),
           periods: shown,
           next_cursor: answer.next_cursor ?? null,
           per_page: periods,
@@ -156,7 +156,7 @@ export function statementsTool(statements: Statements) {
         ...(answer.periods.length ? [] : ["No periods in this range."]),
       ];
       const more = answer.next_cursor
-        ? [`next periods: statements with after=${answer.next_cursor}, periods=${answer.per_page}`]
+        ? [`next periods: statements with cursor=${answer.next_cursor}, periods=${answer.per_page}`]
         : [];
       const blocks = answer.periods.map((period) => {
         const span = period.start ? `${period.start} to ${period.end}` : `at ${period.end}`;

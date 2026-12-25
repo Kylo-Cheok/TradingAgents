@@ -8,6 +8,7 @@ import { DataError } from "../src/data/errors.js";
 import { route } from "../src/data/router.js";
 import { dataProviders } from "../src/engine/factory.js";
 import { dataTools } from "../src/tools/catalog.js";
+import { statementsTool } from "../src/tools/statements.js";
 import { instrument } from "../src/tools/tool-text.js";
 
 const date = "2026-06-15";
@@ -141,6 +142,15 @@ test("historical A-share news stops at midnight in Shanghai, not UTC", async () 
   );
 });
 
+test("Eastmoney news rejects a pagination cursor", async () => {
+  const fetch = fixture(() => new Response('news({"result":{"cmsArticleWebOld":[]}});'));
+  const { capabilities } = route({ aShare: aShareProvider({ fetch, now }) });
+  await assert.rejects(
+    capabilities.news.articles({ symbol: "600519", limit: 5, cursor: "next-page" }),
+    errorKind("unsupported"),
+  );
+});
+
 test("routing preserves a US quote in a batch that also contains a mainland security", async () => {
   const r = Array.from({ length: 53 }, () => "");
   Object.assign(r, { 1: "Mainland listing", 2: "600519", 3: "123.45", 30: "20260615150000", 45: "10.5" });
@@ -209,9 +219,11 @@ test("Sina cumulative interim reports are not presented as standalone quarters",
           report_date: [
             { date_value: "20260331", date_type: 1 },
             { date_value: "20251231", date_type: 4 },
+            { date_value: "20241231", date_type: 4 },
           ],
           report_list: {
             "20251231": { rCurrency: "CNY", data: [{ item_title: "营业收入", item_value: "123.4" }] },
+            "20241231": { rCurrency: "CNY", data: [{ item_title: "营业收入", item_value: "100" }] },
           },
         },
       },
@@ -227,15 +239,28 @@ test("Sina cumulative interim reports are not presented as standalone quarters",
     errorKind("unsupported"),
   );
   assert.equal(calls.length, 0);
-  const { data } = await capabilities.statements.statement("600519", {
-    statement: "income_statement",
-    periodType: "annual",
-    limit: 1,
-  });
-  assert.deepEqual(data.periods, [
-    { period_end: "2025-12-31", lines: [{ line: "营业收入", value: 123.4, unit: "CNY" }] },
-  ]);
+  const tool = statementsTool(capabilities.statements);
+  assert.ok(tool.kind === "data");
+  const request = { symbol: "600519", statement: "income_statement", period_type: "annual", periods: 1 };
+  const ctx = { signal: new AbortController().signal };
+  const first = await tool.run(tool.input.parse(request), ctx);
+  assert.equal(first.payload.periods[0]?.end, "2025-12-31");
+  assert.deepEqual(first.payload.periods[0]?.lines, [{ line: "营业收入", value: 123.4, unit: "CNY" }]);
+  assert.deepEqual(first.payload.succession, []);
+  assert.equal(first.payload.next_cursor, "2025-12-31");
   assert.equal(calls[0]?.searchParams.get("paperCode"), "sh600519");
+
+  const second = await tool.run(tool.input.parse({ ...request, cursor: first.payload.next_cursor }), ctx);
+  assert.deepEqual(
+    second.payload.periods.map((period) => period.end),
+    ["2024-12-31"],
+  );
+  assert.equal(second.payload.next_cursor, null);
+  await assert.rejects(
+    tool.run(tool.input.parse({ ...request, cursor: "2025-02-30" }), ctx),
+    errorKind("invalid"),
+  );
+  assert.equal(calls.length, 2);
 });
 
 test("CLI checks its scan-specific flags before collecting data", () => {
